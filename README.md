@@ -17,7 +17,15 @@ then a robust windowed level curve (70th percentile, immune to daily/weekly
 cycles and recurring operating levels) is fitted with step and hinge
 (constant-then-linear) models to tell `step_stable` from `sustained_rise`,
 a middle-peak plus recovery test finds `spike_recovery`, and a tail-only
-departure test implements rule C for `insufficient_data`. Onsets are
-estimated from the first sustained crossing (step/spike) or the hinge point
-(rise), using the midpoint of a bracketing gap when the change falls across
-an inactive period. Fully deterministic.
+departure test implements rule C for `insufficient_data`. Rise onsets come
+from a breakpoint fit (constant baseline, then a sqrt/linear/quadratic
+segment, plus a two-stage fit when the extra kink clearly helps) on the
+cleaned points, falling back to the level-curve crossing estimate when the
+pre-onset readings interleave operating levels; step onsets walk back along
+a fitted ramp edge when the transition is a finite ramp, and spike onsets
+use a 30%-of-peak crossing. Rule C's "return to an earlier high regime"
+check reads the pre-transient window levels, so regimes erased by transient
+removal still count. Onsets are estimated from the first sustained crossing
+(step/spike) or the fitted breakpoint (rise), using the midpoint of a
+bracketing gap when the change falls across an inactive period. Fully
+deterministic.

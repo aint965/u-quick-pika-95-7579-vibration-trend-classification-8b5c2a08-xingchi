@@ -4,7 +4,12 @@ Pipeline: detect inactive floor readings -> active count/span rules (A/B) ->
 remove isolated glitches -> windowed level curve (median of the upper
 half, robust to cycles and recurring operating levels) -> spike test -> remove restart
 transients -> step / rise fits on the level curve -> rule C tail check ->
-label + onset. Deterministic; near-linear time.
+label + onset. Rise onsets come from a breakpoint fit (constant baseline,
+then a sqrt/linear/quadratic segment, plus a two-stage fit when the extra
+kink clearly helps) on the cleaned points, falling back to the level-curve
+crossing estimate when the pre-onset readings interleave operating levels;
+step onsets walk back along a fitted ramp edge when the transition is a
+finite ramp. Deterministic; near-linear time.
 """
 import json
 import math
@@ -169,6 +174,163 @@ def classify(t, v):
                     return ct[j]
         return None
 
+    def fit_onset(anchor, e_ref, ft, fy):
+        """Breakpoint fit for a rise onset: constant baseline, then
+        e + A*(t-b)**p with p in {0.5, 1, 2} (decelerating, linear,
+        accelerating). Scored by SSE over the given level series; the
+        breakpoint minimising SSE is the onset. The old crossing +
+        walk-back estimate is biased early for a concave rise (it
+        divides by the small late slope) and late for a slow linear
+        one (the walk-back is capped); the fit uses the whole shape.
+        Returns None when no candidate qualifies."""
+        m = len(ft)
+        if m < 12:
+            return None
+        pt = [0.0] * (m + 1)
+        pt2 = [0.0] * (m + 1)
+        py = [0.0] * (m + 1)
+        pty = [0.0] * (m + 1)
+        pyy = [0.0] * (m + 1)
+        for i in range(m):
+            pt[i + 1] = pt[i] + ft[i]
+            pt2[i + 1] = pt2[i] + ft[i] * ft[i]
+            py[i + 1] = py[i] + fy[i]
+            pty[i + 1] = pty[i] + ft[i] * fy[i]
+            pyy[i + 1] = pyy[i] + fy[i] * fy[i]
+        sy = py[m]
+        syy = pyy[m]
+        lo = max(t0 + 10.0, anchor - 35.0)
+        hi = min(t1 - 14.0, anchor + 25.0)
+        cands = [x for x in ft if lo <= x <= hi]
+        if len(cands) > 60:
+            stp = len(cands) / 60.0
+            cands = [cands[int(i * stp)] for i in range(60)]
+        best = None
+        for b in cands:
+            jf = bisect_left(ct, b)
+            if jf < 6 or len(ct) - jf < 7:
+                continue
+            if ct[jf - 1] - ct[0] < 10.0 or ct[-1] - ct[jf] < 14.0:
+                continue
+            j = bisect_left(ft, b)
+            n2 = m - j
+            su = (pt[m] - pt[j]) - n2 * b
+            suu = (pt2[m] - pt2[j]) - 2.0 * b * (pt[m] - pt[j]) \
+                + n2 * b * b
+            suy = (pty[m] - pty[j]) - b * (py[m] - py[j])
+            su05 = su2 = suu2 = suy05 = suy2 = sud = 0.0
+            for q in range(j, m):
+                d = ft[q] - b
+                d2 = d * d
+                u = math.sqrt(d)
+                su05 += u
+                suy05 += fy[q] * u
+                su2 += d2
+                suu2 += d2 * d2
+                suy2 += fy[q] * d2
+                sud += d
+            for (su_, suu_, suy_) in ((su, suu, suy),
+                                      (su05, sud, suy05),
+                                      (su2, suu2, suy2)):
+                det = m * suu_ - su_ * su_
+                if det <= 1e-9:
+                    continue
+                a = (m * suy_ - su_ * sy) / det
+                e = (sy - a * su_) / m
+                if a < 0 or abs(e - e_ref) > 0.4:
+                    continue
+                sse = (syy - 2.0 * e * sy - 2.0 * a * suy_
+                       + m * e * e + 2.0 * e * a * su_ + a * a * suu_)
+                if best is None or sse < best[0]:
+                    best = (sse, b)
+        return None if best is None else (best[1], best[0])
+
+    def fit_onset_3seg(ft, fy, anchor, sse2):
+        """Two-stage rise: constant, then two lines (free intercepts).
+        Returns the first breakpoint when the 3-piece fit beats the
+        best 2-piece fit by >10% (a single line cannot fit two stages,
+        but for a one-stage rise the extra kink only fits noise, so
+        the improvement stays small); else None."""
+        m = len(ft)
+        if m < 20:
+            return None
+        pt = [0.0] * (m + 1)
+        pt2 = [0.0] * (m + 1)
+        py = [0.0] * (m + 1)
+        pty = [0.0] * (m + 1)
+        pyy = [0.0] * (m + 1)
+        for i in range(m):
+            pt[i + 1] = pt[i] + ft[i]
+            pt2[i + 1] = pt2[i] + ft[i] * ft[i]
+            py[i + 1] = py[i] + fy[i]
+            pty[i + 1] = pty[i] + ft[i] * fy[i]
+            pyy[i + 1] = pyy[i] + fy[i] * fy[i]
+
+        def seg(a, b):
+            return (b - a, pt[b] - pt[a], pt2[b] - pt2[a],
+                    py[b] - py[a], pty[b] - pty[a], pyy[b] - pyy[a])
+
+        def sse_c(a, b):
+            n, _, _, sy, _, syy = seg(a, b)
+            return syy - sy * sy / n if n > 0 else 0.0
+
+        def sse_l(a, b):
+            n, st, stt, sy, sty, syy = seg(a, b)
+            if n <= 0:
+                return 0.0
+            den = n * stt - st * st
+            if den <= 0:
+                return sse_c(a, b)
+            s = (n * sty - st * sy) / den
+            ic = (sy - s * st) / n
+            return (syy - 2 * ic * sy - 2 * s * sty + n * ic * ic
+                    + 2 * ic * s * st + s * s * stt)
+
+        def slope(a, b):
+            n, st, stt, sy, sty, _ = seg(a, b)
+            den = n * stt - st * st
+            return (n * sty - st * sy) / den if den > 0 else 0.0
+
+        lo = max(t0 + 10.0, anchor - 35.0)
+        hi = min(t1 - 14.0, anchor + 25.0)
+        c1 = [i for i in range(6, m - 12) if lo <= ft[i] <= hi]
+        if len(c1) > 40:
+            stp = len(c1) / 40.0
+            c1 = [c1[int(i * stp)] for i in range(40)]
+        best = None
+        for i1 in c1:
+            if ct and (bisect_left(ct, ft[i1]) < 6):
+                continue
+            c2 = [i for i in range(i1 + 5, m - 6)
+                  if ft[i] - ft[i1] >= 20.0
+                  and ft[-1] - ft[i] >= 20.0]
+            if len(c2) > 40:
+                stp = len(c2) / 40.0
+                c2 = [c2[int(i * stp)] for i in range(40)]
+            for i2 in c2:
+                if slope(i1, i2) <= 0 or slope(i2, m) <= 0:
+                    continue
+                s3 = sse_c(0, i1) + sse_l(i1, i2) + sse_l(i2, m)
+                if best is None or s3 < best[0]:
+                    best = (s3, i1, i2)
+        if best is not None and best[0] < 0.9 * sse2:
+            _, i1, i2 = best
+            b1 = ft[i1]
+            # the middle line has a free intercept, so it meets the
+            # baseline slightly after the true onset (the first stage
+            # is only detectable once it clears the noise): extrapolate
+            # it back to the constant segment's level, at most 15 days
+            s1 = slope(i1, i2)
+            if s1 > 0:
+                n, st, _, sy, sty, _ = seg(i1, i2)
+                ic1 = (sy - s1 * st) / n if n > 0 else 0.0
+                e_c = py[i1] / i1
+                t_cross = (e_c - ic1) / s1
+                if b1 - 15.0 <= t_cross < b1:
+                    b1 = t_cross
+            return b1
+        return None
+
     wins, w, step = build_wins(ct, cy)
     tw, lw, ww, e, late_level = levels(wins)
     peak = max(lw)
@@ -186,7 +348,11 @@ def classify(t, v):
         elev = [(tt, yy) for tt, yy in zip(ct, cy)
                 if yy > e_sp + 0.5 * (peak - e_sp)]
         if len(rec) >= 2 and len(elev) >= 3 and elev[-1][0] - elev[0][0] >= 2.0:
-            onset = first_cross(e_sp + 0.5 * (peak - e_sp), e_sp, peak, 0.3,
+            # 30% of the peak, not 50%: a gradual (sine/triangle)
+            # bump only reaches half height days after it starts, so
+            # the 50% crossing is systematically late; the next-3
+            # median confirmation still guards against noise
+            onset = first_cross(e_sp + 0.3 * (peak - e_sp), e_sp, peak, 0.25,
                                 tw[pk] - w - 3.0, tw[pk] + 5.0)
             if onset is not None:
                 return "spike_recovery", onset
@@ -194,6 +360,11 @@ def classify(t, v):
     # ---- restart transients: a short coherent elevated run that decays
     # and returns to the surrounding baseline (a step or spike does not
     # return, so it is never dropped here) ------------------------------
+    # keep the pre-transient window levels: rule C's "return to an
+    # earlier high regime" check must see regimes the transient removal
+    # erased (e.g. recurring operating levels whose high runs were
+    # dropped as transients)
+    tw_pre, lw_pre = tw, lw
     drop = [False] * len(ct)
     j = 0
     while j < len(ct):
@@ -340,23 +511,29 @@ def classify(t, v):
                 late_rise = sl * (xs[-1] - xs[0])
             rise = dur >= 10.0 and late_rise > 0.10
             if rise:
-                # onset: interpolate where the level curve crosses
-                # baseline + 0.25, then walk back by the time the level
-                # needed to gain that 0.25 at the local post-crossing
-                # slope (a slow linear rise crosses late; a fast or
-                # accelerating one crosses near its start)
-                onset = None
                 hs = best_h[1] if best_h is not None else s
+                # Crossing + walk-back: interpolate where the level
+                # curve crosses baseline + 0.25, then walk back by the
+                # time the level needed to gain that 0.25 at the local
+                # post-crossing slope. Reliable for a fast rise (the
+                # walk-back is short and uncapped); for a slow or
+                # concave rise the walk-back is capped at 15 days and
+                # biased (early for concave, late for slow linear), so
+                # use the breakpoint fit on the cleaned points instead.
+                cross = None
+                sl = 0.0
                 ci = None
                 for wi in range(len(wins)):
-                    if tw[wi] >= tw[hs] - 2 * step and ls[wi] > e2 + 0.25:
+                    if tw[wi] >= tw[hs] - 2 * step \
+                            and ls[wi] > e2 + 0.25:
                         ci = wi
                         break
                 if ci is not None:
                     if ci > 0 and ls[ci - 1] <= e2 + 0.25:
                         frac = ((e2 + 0.25 - ls[ci - 1])
                                 / (ls[ci] - ls[ci - 1]))
-                        tcross = tw[ci - 1] + frac * (tw[ci] - tw[ci - 1])
+                        tcross = (tw[ci - 1]
+                                  + frac * (tw[ci] - tw[ci - 1]))
                     else:
                         tcross = tw[ci]
                     seg = [(tt, l) for tt, l in zip(tw, ls)
@@ -370,12 +547,38 @@ def classify(t, v):
                         mx = sum(xs) / len(xs)
                         my = sum(ys) / len(ys)
                         den = sum((x - mx) ** 2 for x in xs)
-                        sl = (sum((x - mx) * (yy - my) for x, yy in seg)
+                        sl = (sum((x - mx) * (yy - my)
+                                  for x, yy in seg)
                               / den if den > 0 else 0.0)
                         if sl > 0.005:
-                            onset = tcross - min(15.0, 0.25 / sl)
-                if onset is None:
-                    onset = max(t0, min(t1, tw[hs] - step / 2.0))
+                            cross = tcross - min(15.0, 0.25 / sl)
+                if cross is None:
+                    cross = max(t0, min(t1, tw[hs] - step / 2.0))
+                # Interleaved operating levels make the point fit
+                # unreliable (a curved segment can mistake the high
+                # level for an early rise, as in dev-1); detect them
+                # from the spread of the pre-hinge log values. With a
+                # single operating level the breakpoint fit is used for
+                # every shape (it handles slow, concave and two-stage
+                # rises, where the crossing walk-back is biased).
+                pre = sorted(yy for tt, yy in zip(ct, cy)
+                             if tt < tw[hs])
+                iqr = (quant(pre, 0.75) - quant(pre, 0.25)
+                       if len(pre) >= 6 else 0.0)
+                if iqr > 0.18:
+                    onset = cross
+                else:
+                    stride = max(1, (len(ct) + 499) // 500)
+                    fp = ct[::stride]
+                    fq = cy[::stride]
+                    got = fit_onset(tw[hs], e2, fp, fq)
+                    if got is not None:
+                        onset, sse2 = got
+                        b3 = fit_onset_3seg(fp, fq, tw[hs], sse2)
+                        if b3 is not None:
+                            onset = b3
+                    else:
+                        onset = cross
                 onset = max(t0, min(t1, onset))
                 change = ("sustained_rise", onset)
             else:
@@ -388,6 +591,43 @@ def classify(t, v):
                                     tw[s] - w - 3.0, tw[s] + 12.0)
                 if onset is None:
                     onset = tw[s]
+                else:
+                    # finite ramp: walk back from the 50% crossing to
+                    # where the transition began. Fit a line to the
+                    # rising edge only (points in the 15%-85% band up
+                    # to just past the crossing); the post-step settling
+                    # tail and far plateau points must not enter the
+                    # fit, and the edge must be a significant rise,
+                    # not baseline noise. An abrupt step has almost no
+                    # such points, so it keeps the crossing time.
+                    band = [(tt, yy) for tt, yy in zip(ct, cy)
+                            if onset - 20.0 <= tt <= onset + 2.0
+                            and e_win + 0.15 * shift_win < yy
+                            < e_win + 0.85 * shift_win]
+                    if (len(band) >= 4
+                            and band[-1][0] - band[0][0] >= 3.0):
+                        xs = [a[0] for a in band]
+                        ys = [a[1] for a in band]
+                        mx = sum(xs) / len(xs)
+                        my = sum(ys) / len(ys)
+                        den = sum((x - mx) ** 2 for x in xs)
+                        sl2 = (sum((x - mx) * (yy - my)
+                                   for x, yy in band)
+                               / den if den > 0 else 0.0)
+                        if sl2 > 0.005:
+                            ic = my - sl2 * mx
+                            res = [yy - (ic + sl2 * x)
+                                   for x, yy in band]
+                            s_res = math.sqrt(
+                                sum(r * r for r in res)
+                                / max(1, len(band) - 2))
+                            se = (s_res / math.sqrt(den)
+                                  if den > 0 else 1e9)
+                            t_base = (e_win - ic) / sl2
+                            if (sl2 / se >= 4.0
+                                    and shift_win / sl2 <= 40.0
+                                    and onset - 20.0 <= t_base < onset):
+                                onset = t_base
                 change = ("step_stable", onset)
             if change is not None and confirmed(change[1]):
                 return change
@@ -420,7 +660,8 @@ def classify(t, v):
                     decay = (median([cy[k] for k in ev[-2:]])
                              < median([cy[k] for k in ev[:2]]) - 0.35)
                     # not a return to an earlier high regime
-                    ret = any(l >= tail_med - 0.25 for tt, l in zip(tw, lw)
+                    ret = any(l >= tail_med - 0.25
+                              for tt, l in zip(tw_pre, lw_pre)
                               if tt < first_t - 7.0)
                     # the departure must be new: level just before was baseline
                     before = [yy for tt, yy in zip(ct, cy)
